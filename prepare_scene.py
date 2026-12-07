@@ -100,6 +100,11 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(args.output.resolve()), check_existing=False)
     report = {
+        "blender_version": bpy.app.version_string,
+        "render_settings": {"width": scene.render.resolution_x, "height": scene.render.resolution_y,
+                            "percentage": scene.render.resolution_percentage, "fps": scene.render.fps},
+        "external_resources": [{"name": image.name, "path": image.filepath,
+                                "packed": bool(image.packed_file)} for image in bpy.data.images],
         "working_blend": str(args.output.resolve()),
         "armature": armature.name,
         "action": action.name,

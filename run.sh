@@ -14,7 +14,12 @@ Usage: run.sh --config BASE.yaml --scene-config SCENE.yaml --action-config ACTIO
 Repeat --scene-config and --action-config to generate their cross product.
 Options:
   --python FILE         WSL controller Python (default: PYTHON_PATH or python3).
-  --dry-run             Preflight every single-sample request without generating.
+  --subject Pxxx        Only generate the selected subject (e.g. P002).
+  --replications SPEC   Only selected replications (e.g. R001-R004 or R001,R003).
+  --camera-workers N    RGB workers per sample: 1 (default), 2 or 4; stop on sample failure when specified.
+  --skip-existing       Skip complete published samples; fail on incomplete outputs.
+  --regenerate          Build validated candidates; publication requires a separate command.
+  --dry-run             Preflight selected requests without generating.
   -h, --help            Show this help.
 EOF
 }
@@ -25,6 +30,11 @@ fail() { printf '[ERROR] %s\n' "$1" >&2; exit 2; }
 CONFIG=""
 PYTHON_EXECUTABLE="${PYTHON_PATH:-python3}"
 DRY_RUN=false
+SKIP_EXISTING=false
+REGENERATE=false
+SUBJECT_FILTER=""
+REPLICATION_SPEC=""
+CAMERA_WORKERS=""
 # Bash Array
 SCENE_CONFIGS=()
 ACTION_CONFIGS=()
@@ -37,7 +47,7 @@ ACTION_CONFIGS=()
 while (($#)); do
     case "$1" in
         # acknowledge valid argument
-        --config|--scene-config|--action-config|--python)
+        --config|--scene-config|--action-config|--python|--subject|--replications|--camera-workers)
             (($# >= 2)) || fail "missing value for $1"
             # record corresponding value
             case "$1" in
@@ -45,17 +55,49 @@ while (($#)); do
                 --scene-config) SCENE_CONFIGS+=("$2") ;;
                 --action-config) ACTION_CONFIGS+=("$2") ;;
                 --python) PYTHON_EXECUTABLE="$2" ;;
+                --subject) SUBJECT_FILTER="$2" ;;
+                --replications) REPLICATION_SPEC="$2" ;;
+                --camera-workers) CAMERA_WORKERS="$2" ;;
             esac
             # move to the next argument pair
             shift 2 ;;
         --dry-run) DRY_RUN=true; shift ;;
+        --skip-existing) SKIP_EXISTING=true; shift ;;
+        --regenerate) REGENERATE=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option: $1" ;;
     esac
 done
+[[ -z "$CAMERA_WORKERS" || "$CAMERA_WORKERS" =~ ^[124]$ ]] || fail "--camera-workers must be 1, 2 or 4"
 
 # if the config are missing, report fail
 [[ -n "$CONFIG" && ${#SCENE_CONFIGS[@]} -gt 0 && ${#ACTION_CONFIGS[@]} -gt 0 ]] || fail "base, scene and action configs are required"
+[[ "$SKIP_EXISTING" == false || "$REGENERATE" == false ]] || fail "--skip-existing conflicts with --regenerate"
+
+# Validate filters before creating a batch record.
+if [[ -n "$SUBJECT_FILTER" && ! "$SUBJECT_FILTER" =~ ^P[0-9]{3}$ ]]; then
+    fail "--subject must be Pxxx, e.g. P002"
+fi
+replication_selected() {
+    local candidate="$1" value start end
+    [[ -z "$REPLICATION_SPEC" ]] && return 0
+    if [[ "$REPLICATION_SPEC" =~ ^R([0-9]{3})-R([0-9]{3})$ ]]; then
+        start=$((10#${BASH_REMATCH[1]}))
+        end=$((10#${BASH_REMATCH[2]}))
+        ((start <= end)) || fail "invalid replication range: $REPLICATION_SPEC"
+        value=$((10#${candidate:1:3}))
+        ((value >= start && value <= end))
+        return
+    fi
+    [[ ",$REPLICATION_SPEC," == *",$candidate,"* ]]
+}
+if [[ -n "$REPLICATION_SPEC" ]]; then
+    if [[ "$REPLICATION_SPEC" =~ ^R[0-9]{3}-R[0-9]{3}$ ]]; then
+        replication_selected R001 >/dev/null || true
+    elif [[ ! "$REPLICATION_SPEC" =~ ^R[0-9]{3}(,R[0-9]{3})*$ ]]; then
+        fail "--replications must be R001-R004 or R001,R003"
+    fi
+fi
 
 # enter the script directory to ensure relative paths are correct
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -78,12 +120,12 @@ fi
 # create a batch record directory and log file
 CONFIG="$(realpath -- "$CONFIG")"
 BATCH_ID="BATCH_$(date -u +%Y%m%dT%H%M%S)_$$"
-BATCH_DIR="runs/$BATCH_ID"
-mkdir -p -- runs
+BATCH_DIR="logs/$BATCH_ID"
+mkdir -p -- logs
 mkdir -- "$BATCH_DIR" || fail "batch record already exists: $BATCH_DIR"
 BATCH_LOG="$BATCH_DIR/batch.log"
 log() { printf '%s\n' "$*" | tee -a "$BATCH_LOG"; }
-log "BATCH $BATCH_ID config=$CONFIG dry_run=$DRY_RUN"
+log "BATCH $BATCH_ID config=$CONFIG dry_run=$DRY_RUN subject=${SUBJECT_FILTER:-all} replications=${REPLICATION_SPEC:-all} skip_existing=$SKIP_EXISTING"
 
 # scan the action config for animated FBX files and validate their names
 scan_action_fbxs() {
@@ -108,6 +150,8 @@ for item in sorted(folder.glob("*.fbx")):
 # process each scene and action
 success=0
 failure=0
+skipped=0
+selected=0
 declare -A seen_samples=()
 # run each scene
 for scene in "${SCENE_CONFIGS[@]}"; do
@@ -147,7 +191,15 @@ for scene in "${SCENE_CONFIGS[@]}"; do
             action_id="${filename:4:4}"
             replication="${filename:8:4}"
             sample_id="${scene_id}${subject}${replication}${action_id}"
-            
+
+            # Exclude other subjects / replications before scheduling work.
+            if [[ -n "$SUBJECT_FILTER" && "$subject" != "$SUBJECT_FILTER" ]]; then
+                continue
+            fi
+            if ! replication_selected "$replication"; then
+                continue
+            fi
+            ((selected += 1))
             if [[ -n "${seen_samples[$sample_id]:-}" ]]; then
                 log "FAIL $sample_id: duplicate selection in this batch"
                 ((failure += 1))
@@ -162,19 +214,44 @@ for scene in "${SCENE_CONFIGS[@]}"; do
                 --config "$CONFIG" --scene-config "$scene" --action-config "$action"
                 --fbx "$fbx" --run-id "$run_id")
             if [[ "$DRY_RUN" == true ]]; then command+=(--dry-run); fi
+            if [[ -n "$CAMERA_WORKERS" ]]; then command+=(--camera-workers "$CAMERA_WORKERS"); fi
+            if [[ "$REGENERATE" == true ]]; then command+=(--regenerate); fi
+            if [[ "$SKIP_EXISTING" == true ]]; then
+                # The controller is the source of truth for publication checks.
+                # check-existing: 0=complete, 3=absent, 1=invalid/other failure.
+                if "${command[@]}" --check-existing >> "$BATCH_LOG" 2>&1; then
+                    log "SKIP $sample_id already published and verified"
+                    ((skipped += 1))
+                    continue
+                else
+                    check_status=$?
+                    if ((check_status != 3)); then
+                        log "FAIL $sample_id existing-output-check exit_code=$check_status"
+                        ((failure += 1))
+                        if [[ -n "$CAMERA_WORKERS" ]]; then break 3; fi
+                        continue
+                    fi
+                fi
+                command+=(--skip-existing)
+            fi
             log "START $sample_id fbx=$fbx run=$run_id"
-            if "${command[@]}" >> "$BATCH_LOG" 2>&1; then
+            if "${command[@]}"; then
                 log "PASS $sample_id"
                 ((success += 1))
             else
                 status=$?
                 log "FAIL $sample_id exit_code=$status"
                 ((failure += 1))
+                if [[ -n "$CAMERA_WORKERS" ]]; then break 3; fi
             fi
         done
     done
 done
 
 # summarize the batch results
-log "SUMMARY success=$success failure=$failure log=$BATCH_LOG"
-((failure == 0 && success > 0))
+if ((selected == 0)); then
+    log "FAIL no FBX matched the specified subject/replication filters"
+    ((failure += 1))
+fi
+log "SUMMARY success=$success skipped=$skipped failure=$failure log=$BATCH_LOG"
+((failure == 0 && (success > 0 || skipped > 0)))

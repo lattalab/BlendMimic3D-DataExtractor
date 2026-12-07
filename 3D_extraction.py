@@ -6,21 +6,17 @@ import shutil
 from mathutils import Vector
 import numpy as np 
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from bone_names import BASE_JOINT_NAMES, resolve_joint_names
+
 HOME_FILE_PATH = os.path.abspath('homefile.blend')
 
 # This Resolution is for human 3.6
 # RESOLUTION = (1000, 1002)
 RESOLUTION = (1920, 1080)
 
-#Crucial joints sufficient for visualisation #FIX ME - Add more joints if desirable for MixamRig
-# [Modified] according to Rokoko Retargeting List
-BASE_JOINT_NAMES = [
-                    'Hips', 'Spine', 'Spine1', 'Spine2', 'Head', 'HeadTop_End',
-                    'LeftUpLeg', 'LeftLeg', 'LeftFoot', 
-                    'RightUpLeg', 'RightLeg', 'RightFoot', 
-                    'LeftShoulder', 'LeftArm', 'LeftForeArm', 'LeftHand',
-                    'RightShoulder', 'RightArm', 'RightForeArm', 'RightHand'
-                    ]
 #Source directory where .fbx exist
 SRC_DATA_DIR ='regular'
 
@@ -50,7 +46,7 @@ def find_action_by_name(target_name):
             
     return None
 
-def fbx2jointDict(joint_names, armature_name, action_name):
+def fbx2jointDict(armature_name, action_name):
     
     # #Remove 'Cube' object if exists in the scene
     # if bpy.data.objects.get('Cube') is not None:
@@ -72,6 +68,8 @@ def fbx2jointDict(joint_names, armature_name, action_name):
 
     armature = bpy.data.objects[armature_name]
     bone_struct = armature.pose.bones
+    joint_names = resolve_joint_names(bone_struct, BASE_JOINT_NAMES)
+    print(f"[*] Resolved 3D joints: {joint_names}")
 
     # Get the action currently playing on this armature
     action = armature.animation_data.action
@@ -190,12 +188,8 @@ if __name__ == '__main__':
                 action_name = argv[i + 1]
                
 
-    #Number of joints to be used from MixamoRig
-    # format: mixamorig:<joint name>
-    joint_names = ['mixamorig'+ joint_id +':' + x for x in BASE_JOINT_NAMES]
-   
     #Convert .fbx files to JSON dict
-    fbx2jointDict(joint_names, armature_name, action_name)
+    fbx2jointDict(armature_name, action_name)
     
     #Convert JSON dict to NPY 
     jointDict2npy(subject, action_name)   

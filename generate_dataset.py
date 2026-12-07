@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
+import time
+from generation_recovery import SampleLock, rename_noreplace, save_state, probe_publication
 import json
 import re
+import struct
 import shutil
 import subprocess
 import sys
@@ -55,6 +60,19 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="validate inputs and print the execution plan without creating files",
     )
+    parser.add_argument(
+        "--skip-existing", action="store_true",
+        help="skip an existing published sample only after a lightweight integrity check",
+    )
+    parser.add_argument(
+        "--check-existing", action="store_true",
+        help="check published output; exit 0=complete, 3=absent, 1=incomplete",
+    )
+    parser.add_argument("--resume", metavar="RUN_ID")
+    parser.add_argument("--regenerate", action="store_true")
+    parser.add_argument("--publish-candidate", metavar="RUN_ID")
+    parser.add_argument("--archive-existing", action="store_true")
+    parser.add_argument("--camera-workers", type=int, choices=(1, 2, 4), default=1)
     return parser.parse_args()
 
 
@@ -267,7 +285,7 @@ def load_and_validate_config(
         "template": scene_file,
         "fbx": fbx,
         "output_root": resolve_path(output.get("root", "dataset")),
-        "runs_root": resolve_path(output.get("runs_root", "runs")),
+        "runs_root": resolve_path(output.get("runs_root", "logs")),
         "blender": resolve_path(str(blender_value)),
         "bash": Path(bash_value).resolve(),
         "annotation_shell": PROJECT_ROOT / "run_annotations.sh",
@@ -278,6 +296,8 @@ def load_and_validate_config(
     for label in ("template", "fbx", "blender", "bash", "annotation_shell", "visualize_shell"):
         if not paths[label].is_file():
             raise PipelineError(f"{label} file does not exist: {paths[label]}")
+        if paths[label].stat().st_size == 0:
+            raise PipelineError(f"{label} file is empty: {paths[label]}")
     if not (PROJECT_ROOT / "export_image.py").is_file():
         raise PipelineError("render script does not exist: export_image.py")
 
@@ -292,7 +312,7 @@ def log_line(log_path: Path, message: str) -> None:
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(f"[{timestamp}] {message}\n")
-    print(message)
+    print(message, flush=True)
 
 
 def run_command(command: list[str], cwd: Path, log_path: Path, label: str) -> None:
@@ -304,30 +324,25 @@ def run_command(command: list[str], cwd: Path, log_path: Path, label: str) -> No
         log_path: File receiving stage output and start/finish messages.
         label: Human-readable stage name used in logs and errors.
     """
-    # Capture combined child-process output to make failures diagnosable.
+    started = time.monotonic()
     log_line(log_path, f"START {label}")
     try:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError as exc:
-        log_line(log_path, f"FAILED {label}: {exc}")
-        raise PipelineError(f"could not start {label}: {exc}") from exc
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(result.stdout)
-        if result.stdout and not result.stdout.endswith("\n"):
-            handle.write("\n")
-    if result.returncode:
-        log_line(log_path, f"FAILED {label} exit_code={result.returncode}")
-        raise PipelineError(f"{label} failed with exit code {result.returncode}; see {log_path}")
-    log_line(log_path, f"DONE {label}")
+        with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace", bufsize=1,
+                              env={**os.environ, "PYTHONUNBUFFERED": "1"}) as child:
+            with log_path.open("a", encoding="utf-8") as handle:
+                for line in child.stdout:
+                    handle.write(line)
+                    handle.flush()
+                    print(line, end="", flush=True)
+            code = child.wait()
+        if code:
+            raise PipelineError(f"{label} exit_code={code}")
+    except (OSError, PipelineError) as exc:
+        log_line(log_path, f"FAILED {label} elapsed={time.monotonic()-started:.2f}s: {exc}")
+        raise PipelineError(str(exc)) from exc
+    log_line(log_path, f"DONE {label} elapsed={time.monotonic()-started:.2f}s")
 
 
 def blender_path(blender: Path, path: Path) -> str:
@@ -345,6 +360,8 @@ def blender_path(blender: Path, path: Path) -> str:
 def blender_command(blender: Path, blend: Path, script: Path, args: list[str]) -> list[str]:
     """Build a Blender command with Windows paths only at the .exe boundary."""
     converted = list(args)
+    if script.name == "export_image.py" and converted:
+        converted[0] = blender_path(blender, Path(converted[0]))
     if blender.suffix.lower() == ".exe":
         for index in range(1, len(converted)):
             if converted[index - 1] in ("--fbx", "--output", "--report"):
@@ -395,8 +412,8 @@ def organize_outputs(
 
     # Stage only the required shared files and camera-specific outputs.
     legacy_dir = work_dir / "BlendMimic3D" / ids["subject"]
-    stage_sample = work_dir / "canonical" / ids["group"]
-    (stage_sample / "shared").mkdir(parents=True)
+    stage_sample = context["stage_sample"]
+    (stage_sample / "shared").mkdir(parents=True, exist_ok=True)
     shared_sources = {
         "pose3d.npz": legacy_dir / "D3_Positions" / config["action"]["name"] / f"{config['action']['name']}.npz",
         "camera_params.npz": legacy_dir / "Cameras" / f"camera_params_{ids['subject']}.npz",
@@ -418,25 +435,17 @@ def organize_outputs(
         annotation_dir = camera_dir / "annotations"
         rgb_dir = camera_dir / "rgb"
         videos_dir = camera_dir / "videos"
-        annotation_dir.mkdir(parents=True)
-        rgb_dir.mkdir()
-        videos_dir.mkdir()
+        annotation_dir.mkdir(parents=True, exist_ok=True)
+        rgb_dir.mkdir(exist_ok=True)
+        videos_dir.mkdir(exist_ok=True)
         split_npz(pose2d_source, f"Cam_{index}", annotation_dir / "pose2d.npz", "positions_2d")
         split_npz(visibility_source, f"Cam_{index}", annotation_dir / "visibility.npz", "visibility")
-        source_images = work_dir / "images" / f"Cam_{index}"
-        image_files = sorted(path for path in source_images.glob("*.png") if path.is_file())
-        if not image_files:
-            raise PipelineError(f"no rendered frames found for {camera_id}: {source_images}")
-        for image_path in image_files:
-            shutil.copy2(image_path, rgb_dir / image_path.name)
-        for video_name in ("original.mp4", "annotated.avi"):
-            source_video = work_dir / "videos" / f"Cam_{index}" / video_name
-            if not source_video.is_file() or source_video.stat().st_size == 0:
-                raise PipelineError(f"camera video is missing: {source_video}")
-            shutil.copy2(source_video, videos_dir / video_name)
-
     # Metadata names each camera's legacy key and calibration matrix index.
     metadata = {
+        "provenance": {**context.get("fingerprints", {}), "blender_version": report.get("blender_version"),
+                       "render_settings": report.get("render_settings"),
+                       "external_resources": report.get("external_resources"),
+                       "external_resource_limit": "External contents are not fingerprinted; verify textures before resume."},
         "dataset_version": str(config["dataset_version"]),
         "sample_id": ids["group"],
         "run_id": ids["run"],
@@ -546,7 +555,7 @@ def validate_staged_sample(sample: Path, config: dict[str, Any], report: dict[st
     subject = config["subject"]["id"]
     size = (config["render"]["width"], config["render"]["height"])
     metadata = json.loads((sample / "metadata.json").read_text(encoding="utf-8"))
-    if metadata["sample_id"] != sample.name or len(metadata["cameras"]) != len(cameras):
+    if metadata["sample_id"] != f"{config['setup']['id']}{subject}{config['replication']['id']}{config['action']['id']}" or len(metadata["cameras"]) != len(cameras):
         raise PipelineError("sample metadata identity or camera count does not match")
     if (sample / "subjects.txt").read_text(encoding="utf-8").splitlines() != [config["action"]["name"]]:
         raise PipelineError("subjects.txt does not match the requested action")
@@ -590,68 +599,234 @@ def validate_staged_sample(sample: Path, config: dict[str, Any], report: dict[st
         raise PipelineError(f"sample validation failed: {exc}") from exc
 
 
-def execute(config: dict[str, Any], context: dict[str, Any]) -> Path:
-    """Generate, validate, and publish one single-person multiview sample.
+def check_published_sample(config: dict[str, Any], context: dict[str, Any]) -> bool:
+    """Quickly verify a published sample before skipping its generation.
 
-    Args:
-        config: Validated generation settings, including render/annotation flags.
-        context: Sample IDs and resolved paths from load_and_validate_config().
-
-    Returns:
-        Path to the published sample directory under the configured output root.
-
-    Note:
-        This function executes one sample and stores its isolated workspace
-        and logs under its own runs/<run_id>/ directory.
+    This checks metadata, annotation structure, all PNG headers and video
+    properties without decoding every image/video again. Successful publication
+    already performed the full validate_staged_sample() check. It cannot detect
+    changed source asset contents without a stored source fingerprint.
     """
-    # Resolve the final sample path and reject conflicting existing outputs.
-    ids = context["ids"]
-    paths = context["paths"]
-    target = paths["output_root"] / ids["group"]
-    run_dir = paths["runs_root"] / ids["run"]
-    if target.exists():
-        raise PipelineError(f"target already exists (no overwrite): {target}")
-    if run_dir.exists():
-        raise PipelineError(f"run record already exists (choose a new run_id): {run_dir}")
+    target = context["paths"]["output_root"] / context["ids"]["group"]
+    if not target.exists():
+        return False
+    if not target.is_dir():
+        raise PipelineError(f"existing output is not a directory: {target}")
 
-    # Create an isolated run workspace and preserve the original request/log.
+    def require_file(path: Path) -> Path:
+        if not path.is_file() or path.stat().st_size == 0:
+            raise PipelineError(f"missing or empty published file: {path}")
+        return path
+
     try:
-        run_dir.mkdir(parents=True)
-    except FileExistsError as exc:
-        raise PipelineError(f"run record already exists (choose a new run_id): {run_dir}") from exc
-    shutil.copy2(paths["scene_config"], run_dir / "scene_config.yaml")
-    shutil.copy2(paths["action_config"], run_dir / "action_config.yaml")
-    saved_request = load_yaml_mapping(paths["config"], "config")
-    saved_request.update({
-        "run_id": ids["run"],
-        "scene_config": str(run_dir / "scene_config.yaml"),
-        "action_config": str(run_dir / "action_config.yaml"),
-        "subject": {"id": ids["subject"]},
-        "replication": {"id": ids["replication"]},
-    })
-    (run_dir / "config.yaml").write_text(
-        yaml.safe_dump(saved_request, sort_keys=False, allow_unicode=True), encoding="utf-8"
-    )
-    log_path = run_dir / "generation.log"
-    log_line(log_path, f"RUN {ids['run']} group={ids['group']}")
-    work_dir = run_dir / "work"
-    extractor_cwd = work_dir / "preprocessing" / "BlendMimic3D-DataExtractor"
-    extractor_cwd.mkdir(parents=True)
-    # Legacy scripts mix process-relative paths with bpy.path.abspath("//").
-    # The two '..' segments resolve to this run's work/BlendMimic3D tree.
-    # The working blend must live in this same cwd for the bpy-relative scripts.
-    working_blend = extractor_cwd / "working_scene.blend"
-    legacy_dir = (extractor_cwd / ".." / ".." / "BlendMimic3D" / ids["subject"]).resolve()
-    expected_legacy_dir = (work_dir / "BlendMimic3D" / ids["subject"]).resolve()
-    if legacy_dir != expected_legacy_dir:
-        raise PipelineError(f"legacy output escapes run workspace: {legacy_dir}")
-    log_line(log_path, f"WORKING_SCENE {working_blend}")
-    log_line(log_path, f"LEGACY_OUTPUT {legacy_dir}")
-    # Fingerprint source assets; the template is checked again before publish.
-    context["template_hash"] = file_sha256(paths["template"])
-    context["fbx_hash"] = file_sha256(paths["fbx"])
+        metadata = json.loads(require_file(target / "metadata.json").read_text(encoding="utf-8"))
+        ids = context["ids"]
+        render = config["render"]
+        if metadata.get("sample_id") != ids["group"]:
+            raise PipelineError("sample ID does not match")
+        if metadata.get("dataset_version") != str(config["dataset_version"]):
+            raise PipelineError("dataset version does not match")
+        if metadata.get("ids") != {key: ids[key] for key in ("setup", "subject", "replication", "action")}:
+            raise PipelineError("sample IDs in metadata do not match")
+        if metadata.get("placement_id") != config["placement_id"]:
+            raise PipelineError("character placement does not match")
+        if metadata.get("source_fbx") != str(context["paths"]["fbx"]):
+            raise PipelineError("source FBX path does not match")
+        if metadata.get("fps") != render["fps"] or metadata.get("resolution") != {
+            "width": render["width"], "height": render["height"]
+        }:
+            raise PipelineError("frame rate or resolution does not match")
+        frame_range = metadata.get("frame_range", {})
+        start, end = frame_range.get("start"), frame_range.get("end")
+        if not isinstance(start, int) or not isinstance(end, int) or end < start:
+            raise PipelineError("invalid metadata frame range")
+        frames = end - start + 1
+        cameras = metadata.get("cameras")
+        if not isinstance(cameras, list) or not cameras:
+            raise PipelineError("metadata camera list is missing")
+        if require_file(target / "subjects.txt").read_text(encoding="utf-8").splitlines() != [config["action"]["name"]]:
+            raise PipelineError("subjects.txt does not match the action")
+        shared = target / "shared"
+        for name in ("pose3d.npz", "camera_params.npz", "matrices.npz"):
+            require_file(shared / name)
+        with np.load(shared / "pose3d.npz") as data:
+            if data["positions_3d"].shape != (frames, 20, 3):
+                raise PipelineError("3D pose shape mismatch")
+        with np.load(shared / "camera_params.npz", allow_pickle=True) as data:
+            if len(data["intrinsic_params"]) != len(cameras):
+                raise PipelineError("camera intrinsic count mismatch")
+            extrinsic = data["extrinsic_params"].item()
+            if len(extrinsic[ids["subject"]]) != len(cameras):
+                raise PipelineError("camera extrinsic count mismatch")
+        with np.load(shared / "matrices.npz") as data:
+            for key in ("K", "RT", "P", "types"):
+                if len(data[key]) != len(cameras):
+                    raise PipelineError(f"camera matrix count mismatch: {key}")
+        for index, camera in enumerate(cameras):
+            camera_id = f"C{index + 1:03d}"
+            if (camera.get("id") != camera_id or camera.get("legacy_key") != f"Cam_{index}"
+                    or camera.get("matrix_index") != index or not camera.get("blender_name")):
+                raise PipelineError(f"camera mapping mismatch: {camera_id}")
+            directory = target / camera_id
+            with np.load(require_file(directory / "annotations" / "pose2d.npz")) as data:
+                if data["positions_2d"].shape != (frames, 20, 2):
+                    raise PipelineError(f"2D pose shape mismatch: {camera_id}")
+            with np.load(require_file(directory / "annotations" / "visibility.npz")) as data:
+                if data["visibility"].shape != (frames, 20):
+                    raise PipelineError(f"visibility shape mismatch: {camera_id}")
+            images = rgb_frames(directory / "rgb", start, end)
+            for png in images:
+                # PNG signature + IHDR dimensions (no full image decode needed here).
+                with png.open("rb") as handle:
+                    header = handle.read(24)
+                if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+                    raise PipelineError(f"invalid PNG header: {png}")
+                width, height = struct.unpack(">II", header[16:24])
+                if (width, height) != (render["width"], render["height"]):
+                    raise PipelineError(f"PNG resolution mismatch: {png}")
+                if cv2.imread(str(png)) is None:
+                    raise PipelineError(f"PNG decoding failed: {png}")
+            for name in ("original.mp4", "annotated.avi"):
+                video = require_file(directory / "videos" / name)
+                capture = cv2.VideoCapture(str(video))
+                try:
+                    if not capture.isOpened():
+                        raise PipelineError(f"cannot open published video: {video}")
+                    count = int(round(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+                    fps = capture.get(cv2.CAP_PROP_FPS)
+                    size = (int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                            int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+                    if count != frames or abs(fps - render["fps"]) > 0.1 or size != (render["width"], render["height"]):
+                        raise PipelineError(f"published video metadata mismatch: {video}")
+                finally:
+                    capture.release()
+                validate_video(video, frames, render["fps"], (render["width"], render["height"]))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError, UnicodeError) as exc:
+        raise PipelineError(f"published sample check failed: {exc}") from exc
+    return True
 
-    # Pass the FBX, placement, and render settings to the Blender-side helper.
+
+def source_fingerprints(config, paths):
+    """Fingerprint inputs and relevant code, including uncommitted changes."""
+    normalized = {k: v for k, v in config.items() if k not in ("run_id",)}
+    return {
+        "config": hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest(),
+        "sources": {k: file_sha256(paths[k]) for k in ("template", "fbx", "scene_config", "action_config")},
+        "code": {p.name: file_sha256(p) for p in list(PROJECT_ROOT.glob("*.py")) + list(PROJECT_ROOT.glob("*.sh"))},
+    }
+
+
+def execute(config: dict[str, Any], context: dict[str, Any]) -> Path:
+    """Run or resume isolated stages, then publish without replacing a target."""
+    ids, paths = context["ids"], context["paths"]
+    target = paths["output_root"] / ids["group"]
+    stage = paths["output_root"] / ".staging" / f"{ids['group']}_{ids['run']}"
+    run_dir = paths["runs_root"] / ids["run"]
+    paths["output_root"].mkdir(parents=True, exist_ok=True)
+    with SampleLock(paths["output_root"] / ".locks" / (ids["group"] + ".lock")):
+        probe_publication(paths["output_root"])
+        return execute_locked(config, context, target, stage, run_dir)
+
+
+def execute_locked(config, context, target, stage, run_dir):
+    """Keep all state changes under the sample lock."""
+    ids, paths = context["ids"], context["paths"]
+    resume = context.get("resume", False)
+    candidate = context.get("regenerate", False)
+    publish_candidate = context.get("publish_candidate", False)
+    if target.exists() and not (candidate or publish_candidate or resume):
+        raise PipelineError(f"target already exists (no overwrite): {target}")
+    fingerprints = source_fingerprints(config, paths)
+    context["fingerprints"] = fingerprints
+    state_path = stage / "state.json"
+    if resume or publish_candidate:
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if state["schema"] != 1 or state["sample_id"] != ids["group"] or state["fingerprints"] != fingerprints:
+                raise PipelineError("checkpoint source/config/code mismatch; use a new run for regeneration")
+        except (OSError, ValueError, KeyError) as exc:
+            raise PipelineError(f"invalid checkpoint: {state_path}: {exc}") from exc
+    else:
+        if stage.exists() or run_dir.exists():
+            raise PipelineError("run already exists; use --resume RUN_ID or choose a new --run-id")
+        stage.mkdir(parents=True)
+        run_dir.mkdir(parents=True)
+        state = {"schema": 1, "sample_id": ids["group"], "fingerprints": fingerprints,
+                 "candidate": candidate, "stages": {}, "created": datetime.now(timezone.utc).isoformat()}
+        save_state(state_path, state)
+        for key in ("config", "scene_config", "action_config"):
+            shutil.copy2(paths[key], run_dir / (key + ".yaml"))
+        request = load_yaml_mapping(paths["config"], "config")
+        request.update(run_id=ids["run"], subject={"id": ids["subject"]},
+                       replication={"id": ids["replication"]},
+                       scene_config=str(paths["scene_config"]), action_config=str(paths["action_config"]))
+        (run_dir / "config.yaml").write_text(yaml.safe_dump(request, sort_keys=False), encoding="utf-8")
+    log_path = run_dir / "generation.log"
+    if target.exists() and resume and not state.get("candidate"):
+        metadata = json.loads((target / "metadata.json").read_text(encoding="utf-8"))
+        if metadata.get("run_id") != ids["run"] or (stage / "sample").exists():
+            raise PipelineError("published target does not match this interrupted publication")
+        validate_staged_sample(target, config, read_scene_report(run_dir))
+        state["stages"]["publication"] = {"status": "done"}
+        save_state(state_path, state)
+        return target
+    if state.get("stages", {}).get("publication", {}).get("status") == "done":
+        if not check_published_sample(config, context):
+            raise PipelineError("checkpoint says publication done but published sample is missing")
+        return target
+    work_dir = stage / "workspace"
+    extractor_cwd = work_dir / "preprocessing" / "BlendMimic3D-DataExtractor"
+    extractor_cwd.mkdir(parents=True, exist_ok=True)
+    working_blend = extractor_cwd / "working_scene.blend"
+    sample = stage / "sample"
+    sample.mkdir(exist_ok=True)
+    context["stage_sample"] = sample
+    free = shutil.disk_usage(stage).free
+    minimum = int(config["output"].get("min_free_bytes", 2 * 1024**3))
+    if free < minimum:
+        raise PipelineError(f"insufficient free space: {free} bytes; minimum={minimum}")
+    log_line(log_path, f"RUN {ids['run']} staging={stage}")
+
+    def checkpoint(name, operation, validate):
+        entry = state["stages"].get(name, {})
+        if entry.get("status") == "done":
+            for filename, digest in entry.get("artifacts", {}).items():
+                artifact = stage / filename
+                if not artifact.is_file() or file_sha256(artifact) != digest:
+                    raise PipelineError(f"checkpoint artifact changed: {artifact}; regenerate in a new run")
+            validate()
+            log_line(log_path, f"REUSE {name}")
+            return
+        start = time.monotonic()
+        state["stages"][name] = {"status": "running"}
+        save_state(state_path, state)
+        log_line(log_path, f"START {name}")
+        try:
+            operation()
+            validate()
+        except BaseException as exc:
+            state["stages"][name] = {"status": "failed", "error": str(exc),
+                                      "elapsed": time.monotonic() - start}
+            save_state(state_path, state)
+            if name in ("annotations", "validation"):
+                save_state(run_dir / "validation.json", {"status": "FAIL", "error": str(exc)})
+            log_line(log_path, f"FAILED {name}: {exc}; resume with --resume {ids['run']}")
+            raise
+        artifacts = {}
+        if name == "prepare_scene":
+            artifacts = {str(working_blend.relative_to(stage)): file_sha256(working_blend)}
+            state["scene_report"] = read_scene_report(run_dir)
+        elif name == "annotations":
+            artifacts = {str(p.relative_to(stage)): file_sha256(p) for p in legacy.rglob("*.npz")}
+        state["stages"][name] = {"status": "done", "elapsed": time.monotonic() - start,
+                                  "artifacts": artifacts}
+        save_state(state_path, state)
+        log_line(log_path, f"DONE {name} elapsed={time.monotonic()-start:.2f}s")
+
+    def nonempty(path):
+        if not path.is_file() or not path.stat().st_size:
+            raise PipelineError(f"missing or empty checkpoint artifact: {path}")
+
     pipeline = config.get("pipeline", {})
     prepare_args = [
         "--fbx", str(paths["fbx"]), "--output", str(working_blend),
@@ -664,97 +839,152 @@ def execute(config: dict[str, Any], context: dict[str, Any]) -> Path:
         "--height", str(config["render"]["height"]),
         "--fps", str(config["render"]["fps"]),
     ]
-    # Open the clean template and save a disposable animated working scene.
-    run_command(
-        blender_command(paths["blender"], paths["template"], Path(__file__).with_name("prepare_scene.py"), prepare_args),
-        extractor_cwd, log_path, "prepare working scene",
-    )
-    if not working_blend.is_file():
-        raise PipelineError(f"prepared working scene is missing: {working_blend}")
+
+    def prepared():
+        nonempty(working_blend)
+        read_scene_report(run_dir)
+    checkpoint("prepare_scene", lambda: run_command(
+        blender_command(paths["blender"], paths["template"], PROJECT_ROOT / "prepare_scene.py", prepare_args),
+        extractor_cwd, log_path, "prepare working scene"), prepared)
     report = read_scene_report(run_dir)
-
-    # The annotation shell owns the ordered 3D/camera/2D/occlusion workflow.
-    armature = str(pipeline.get("armature_name", "GeneratedCharacter"))
-    joint_id = str(pipeline.get("joint_id", ""))
-    subject = ids["subject"]
-    action_name = str(config["action"]["name"])
-    run_command(
-        [
-            str(paths["bash"]), paths["annotation_shell"].as_posix(),
-            "--blend-file", working_blend.as_posix(),
-            "--blender", paths["blender"].as_posix(),
-            "--action", action_name, "--subject", subject,
-            "--joint-id", joint_id, "--armature", armature,
-        ],
-        extractor_cwd, log_path, "extract annotations",
-    )
-
-    # The legacy visualization shell renders RGB once and draws each overlay.
+    if state.get("scene_report") != report:
+        raise PipelineError("checkpoint camera/frame report changed")
+    legacy = work_dir / "BlendMimic3D" / ids["subject"]
+    action = config["action"]["name"]
+    def annotations_valid():
+        expected = [
+            (legacy / "D3_Positions" / action / (action + ".npz"), {"positions_3d": (report["frame_range"][1]-report["frame_range"][0]+1,20,3)}),
+            (legacy / "D2_Positions" / action / "2D_positions.npz", {f"Cam_{i}": (report["frame_range"][1]-report["frame_range"][0]+1,20,2) for i in range(len(report["cameras"]))}),
+            (legacy / "Occlusions" / action / "occluded_kpt.npz", {f"Cam_{i}": (report["frame_range"][1]-report["frame_range"][0]+1,20) for i in range(len(report["cameras"]))})]
+        for path, shapes in expected:
+            with np.load(path) as data:
+                if any(data[k].shape != shape for k, shape in shapes.items()):
+                    raise PipelineError(f"annotation shape mismatch: {path}")
+        for path in (legacy / "Cameras" / f"camera_params_{ids['subject']}.npz",
+                     legacy / "Cameras" / f"matrices_{ids['subject']}.npz", legacy / "subjects.txt"):
+            nonempty(path)
+    checkpoint("annotations", lambda: run_command([
+        str(paths["bash"]), str(paths["annotation_shell"]), "--blend-file", str(working_blend),
+        "--blender", str(paths["blender"]), "--action", action, "--subject", ids["subject"],
+        "--armature", str(pipeline.get("armature_name", "GeneratedCharacter"))],
+        extractor_cwd, log_path, "annotations"), annotations_valid)
     start, end = report["frame_range"]
-    run_command(
-        [
-            str(paths["bash"]), paths["visualize_shell"].as_posix(),
-            "--blend", working_blend.as_posix(),
-            "--blender", paths["blender"].as_posix(),
-            "--python", Path(sys.executable).as_posix(),
-            "--subject", subject,
-            "--img-dir", "../../images",
-            "--video-dir", "../../videos",
-            "--fps", str(config["render"]["fps"]),
-            "--frame-start", str(start), "--frame-end", str(end),
-            "--width", str(config["render"]["width"]),
-            "--height", str(config["render"]["height"]),
-            "--strict",
-        ],
-        extractor_cwd, log_path, "render and visualize cameras",
-    )
-    log_line(log_path, "START encode original videos")
-    encode_original_videos(work_dir, report, config["render"])
-    log_line(log_path, "DONE encode original videos")
+    size = (config["render"]["width"], config["render"]["height"])
+    def rgb_valid(rgb):
+        for path in rgb_frames(rgb, start, end):
+            image = cv2.imread(str(path))
+            if image is None or (image.shape[1], image.shape[0]) != size:
+                raise PipelineError(f"invalid RGB checkpoint: {path}")
 
-    # Refuse to publish if generation modified either source asset.
-    if file_sha256(paths["template"]) != context["template_hash"]:
-        raise PipelineError("template scene changed during generation; refusing to publish output")
-    if file_sha256(paths["fbx"]) != context["fbx_hash"]:
-        raise PipelineError("animated FBX changed during generation; refusing to publish output")
+    def render(index, cid, rgb, render_log):
+        if rgb.exists() and any(rgb.iterdir()):
+            retained = stage / "incomplete" / f"{cid}_{time.time_ns()}"
+            retained.parent.mkdir(exist_ok=True)
+            rename_noreplace(rgb, retained)
+        run_command(blender_command(paths["blender"], working_blend, PROJECT_ROOT / "export_image.py",
+            [str(sample), "--canonical", "--camera-index", str(index)]),
+            extractor_cwd, render_log, f"render {cid}")
 
-    # Collect, validate and publish one complete multiview sample.
-    stage_sample = organize_outputs(config, context, run_dir, work_dir)
+    cameras = [(index, f"C{index+1:03d}") for index in range(len(report["cameras"]))]
+    workers = context.get("camera_workers", 1)
+    started = time.monotonic()
+    failures = []
     try:
-        validate_staged_sample(stage_sample, config, report)
-    except PipelineError as exc:
-        (run_dir / "validation.json").write_text(
-            json.dumps({"status": "FAIL", "error": str(exc)}, indent=2) + "\n", encoding="utf-8"
-        )
-        raise
-    (run_dir / "validation.json").write_text(
-        json.dumps({"status": "PASS", "sample_id": ids["group"]}, indent=2) + "\n", encoding="utf-8"
-    )
-    paths["output_root"].mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        log_line(log_path, f"FAILED publish: target appeared during generation: {target}")
-        raise PipelineError(f"target appeared during generation (no overwrite): {target}")
-    try:
-        stage_sample.rename(target)
-    except OSError as exc:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = []
+            for index, cid in cameras:
+                rgb = sample / cid / "rgb"
+                name = f"render_{cid}"
+                future = None
+                if state["stages"].get(name, {}).get("status") != "done":
+                    state["stages"][name] = {"status": "running"}
+                    save_state(state_path, state)
+                    future = pool.submit(render, index, cid, rgb, run_dir / f"{name}.log")
+                jobs.append((name, rgb, future))
+            # Only the controller validates artifacts and writes checkpoint state.
+            for name, rgb, future in jobs:
+                try:
+                    checkpoint(name, future.result if future else lambda: None,
+                               lambda: rgb_valid(rgb))
+                except Exception as exc:
+                    failures.append(f"{name}: {exc}")
+    finally:
+        log_line(log_path, f"RGB rendering and checks workers={workers} wall_clock={time.monotonic()-started:.2f}s")
+    if failures:
+        raise PipelineError("; ".join(failures))
+
+    for index, cid in cameras:
+        rgb = sample / cid / "rgb"
+        videos = sample / cid / "videos"
+        videos.mkdir(parents=True, exist_ok=True)
+        for kind, filename in (("annotated", "annotated.avi"), ("original", "original.mp4")):
+            output = videos / filename
+            def encode(kind=kind, output=output, index=index):
+                if output.exists():
+                    try:
+                        validate_video(output, end-start+1, config["render"]["fps"], size)
+                        return
+                    except PipelineError:
+                        retained = stage / "incomplete" / f"{cid}_{time.time_ns()}_{output.name}"
+                        retained.parent.mkdir(exist_ok=True)
+                        rename_noreplace(output, retained)
+                temporary = output.with_name("pending." + output.name)
+                if temporary.exists():
+                    temporary.unlink()
+                if kind == "annotated":
+                    run_command([str(paths["bash"]), str(paths["visualize_shell"]), "--blend", str(working_blend),
+                        "--subject", ids["subject"], "--python", sys.executable, "--img-dir", str(sample),
+                        "--video-dir", str(sample), "--canonical", "--camera-index", str(index),
+                        "--skip-render", "--fps", str(config["render"]["fps"]), "--strict",
+                        "--frame-start", str(start), "--frame-end", str(end),
+                        "--width", str(size[0]), "--height", str(size[1])],
+                        extractor_cwd, log_path, f"annotate {cid}")
+                else:
+                    writer = cv2.VideoWriter(str(temporary), cv2.VideoWriter_fourcc(*"mp4v"), config["render"]["fps"], size)
+                    if not writer.isOpened():
+                        raise PipelineError(f"cannot encode {temporary}")
+                    try:
+                        for path in rgb_frames(rgb, start, end):
+                            writer.write(cv2.imread(str(path)))
+                    finally:
+                        writer.release()
+                    validate_video(temporary, end-start+1, config["render"]["fps"], size)
+                    rename_noreplace(temporary, output)
+            checkpoint(f"{kind}_{cid}", encode,
+                       lambda output=output: validate_video(output, end-start+1, config["render"]["fps"], size))
+    checkpoint("organize", lambda: organize_outputs(config, context, run_dir, work_dir),
+               lambda: nonempty(sample / "metadata.json"))
+    if source_fingerprints(config, paths) != fingerprints:
+        raise PipelineError("source/config/code changed during generation; staging retained")
+    checkpoint("validation", lambda: None,
+               lambda: validate_staged_sample(sample, config, report))
+    save_state(run_dir / "validation.json", {"status": "PASS", "sample_id": ids["group"]})
+    if state["candidate"] and not publish_candidate:
+        log_line(log_path, f"CANDIDATE READY {stage}; publish with --publish-candidate {ids['run']} --archive-existing")
+        return sample
+
+    def publish():
+        archive = paths["output_root"] / ".archive" / f"{ids['group']}_{ids['run']}"
         if target.exists():
-            log_line(log_path, f"FAILED publish: target appeared during generation: {target}")
-            raise PipelineError(f"target appeared during generation (no overwrite): {target}") from exc
-        raise
+            if not (publish_candidate and context.get("archive_existing")):
+                raise PipelineError("existing sample requires --publish-candidate RUN_ID --archive-existing")
+            archive.parent.mkdir(exist_ok=True)
+            state["archive"] = str(archive)
+            save_state(state_path, state)
+            rename_noreplace(target, archive)
+        try:
+            rename_noreplace(sample, target)
+        except OSError:
+            if archive.exists() and not target.exists():
+                rename_noreplace(archive, target)
+            raise
+    checkpoint("publication", publish, lambda: nonempty(target / "metadata.json"))
     log_line(log_path, f"PUBLISHED {target}")
-
-    # Remove intermediate files on success unless workspace retention is enabled.
     if not config["output"].get("save_working_blend", False):
         try:
             shutil.rmtree(work_dir)
-            log_line(log_path, "Removed temporary work directory")
         except OSError as exc:
-            log_line(
-                log_path,
-                f"WARNING: Dataset published successfully, "
-                f"but temporary workspace cleanup failed: {exc}"
-            )
-            
+            log_line(log_path, f"WARNING cleanup failed after publication: {exc}")
     return target
 
 
@@ -764,7 +994,7 @@ def main() -> int:
     args = parse_args()
     try:
         config, context = load_and_validate_config(
-            args.config, args.scene_config, args.action_config, args.fbx, args.run_id
+            args.config, args.scene_config, args.action_config, args.fbx, args.resume or args.publish_candidate or args.run_id
         )
         ids = context["ids"]
         paths = context["paths"]
@@ -775,9 +1005,29 @@ def main() -> int:
         print(f"Target output:  {target}")
         run_dir = paths["runs_root"] / ids["run"]
         print(f"Run record:     {run_dir}")
-        if target.exists():
+        if args.check_existing:
+            if not target.exists():
+                print(f"NOT_FOUND {ids['group']}")
+                return 3
+            check_published_sample(config, context)
+            print(f"COMPLETE {ids['group']}")
+            return 0
+        context["camera_workers"] = args.camera_workers
+        context.update(resume=bool(args.resume), regenerate=args.regenerate,
+                       publish_candidate=bool(args.publish_candidate), archive_existing=args.archive_existing)
+        if sum((bool(args.resume), bool(args.publish_candidate), args.regenerate)) > 1:
+            raise PipelineError("choose only one of --resume, --regenerate, --publish-candidate")
+        if args.skip_existing and (args.regenerate or args.publish_candidate or args.resume):
+            raise PipelineError("--skip-existing cannot be combined with recovery operations")
+        if args.archive_existing and not args.publish_candidate:
+            raise PipelineError("--archive-existing requires --publish-candidate RUN_ID")
+        if target.exists() and not (args.regenerate or args.publish_candidate or args.resume):
+            if args.skip_existing:
+                check_published_sample(config, context)
+                print(f"SKIP_EXISTING {ids['group']} (published sample verified)")
+                return 0
             raise PipelineError(f"target already exists (no overwrite): {target}")
-        if run_dir.exists():
+        if run_dir.exists() and not (args.resume or args.publish_candidate):
             raise PipelineError(f"run record already exists (choose a new run_id): {run_dir}")
         # Dry run stops after preflight checks; it does not launch Blender.
         if args.dry_run:
@@ -786,7 +1036,7 @@ def main() -> int:
         result = execute(config, context)
         print(f"Generation complete: {result}")
         return 0
-    except PipelineError as exc:
+    except (PipelineError, OSError, RuntimeError, ValueError, KeyError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

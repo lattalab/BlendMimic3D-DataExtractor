@@ -10,12 +10,19 @@ assets/action_template/*
 assets/animated_character/*
 assets/character_template/*
 assets/scene_template/*
+assets/scene_templates/
 
 # Generated pipeline outputs. Keep only their documentation files.
 runs/*
 !runs/README.md
 
-tests/*
+/logs/
+/.staging/
+/.locks/
+/.archive/
+/dataset/
+/images/
+/configs.zip
 
 __pycache__/
 *.py[cod]

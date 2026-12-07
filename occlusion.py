@@ -7,14 +7,10 @@ import bpy_extras
 import numpy as np
 #from bpy_extras import object_utils
 
-#Crucial joints sufficient for visualisation #FIX ME - Add more joints if desirable for MixamRig
-BASE_JOINT_NAMES = [
-                    'Hips', 'Spine', 'Spine1', 'Spine2', 'Head', 'HeadTop_End',
-                    'LeftUpLeg', 'LeftLeg', 'LeftFoot', 
-                    'RightUpLeg', 'RightLeg', 'RightFoot', 
-                    'LeftShoulder', 'LeftArm', 'LeftForeArm', 'LeftHand',
-                    'RightShoulder', 'RightArm', 'RightForeArm', 'RightHand'
-                    ]
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from bone_names import BASE_JOINT_NAMES, resolve_joint_names
 
 num_joints = len(BASE_JOINT_NAMES)  # Number of joints to be used from MixamoRig
 
@@ -191,16 +187,7 @@ if __name__ == '__main__':
                 end_frame = argv[i + 1]
                
 
-    #Number of joints to be used from MixamoRig
-    joint_names = ['mixamorig'+ joint_id +':' + x for x in BASE_JOINT_NAMES]
-    
     OUT_DATA_DIR = f"../../BlendMimic3D/{subject}/Occlusions"
-
-    # Create the directory to save the NPZ file if it does not exist
-    save_dir = os.path.join(OUT_DATA_DIR, action_name)
-    #Make save_dir
-    if not os.path.exists(save_dir):
-        os.makedirs(save_dir)
     
     # List of camera names
     # [Modified when needed] List of camera names, matching with your blender object name!
@@ -210,6 +197,10 @@ if __name__ == '__main__':
 
     # Replace 'Armature' with the actual name of your armature object
     armature = bpy.data.objects[armature_name]
+    joint_names = resolve_joint_names(armature.pose.bones, BASE_JOINT_NAMES)
+    print(f"[*] Resolved visibility joints: {joint_names}")
+    save_dir = os.path.join(OUT_DATA_DIR, action_name)
+    os.makedirs(save_dir, exist_ok=True)
     keypoints = armature.pose.bones
     bone_struct = bpy.data.objects[armature_name].pose.bones
     action = armature.animation_data.action

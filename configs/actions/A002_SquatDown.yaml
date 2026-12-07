@@ -1,0 +1,11 @@
+id: A002
+name: squat_down
+
+actor_count: 1
+interaction_type: none
+
+assets:
+  animated_fbx_dir: assets/animated_character/A002_SquatDown
+
+start_points:
+  S001: walk_start_01

@@ -25,7 +25,7 @@ Blender can be downloaded from the [official website](https://www.blender.org/do
 ## Contents
 
 ### Annotation Parts
-- `run.sh`: Sequential Scene, Action, and animated FBX batch controller.
+- `run.sh`: Sequential sample controller with optional parallel camera RGB rendering.
 - `generate_dataset.py`: Single-sample controller with isolated Run workspace.
 - `run_annotations.sh`: Ordered 3D, camera, 2D, and occlusion extraction.
 - `ActionDetect.py`: Blender helper script to inspect armatures and animations within a `.blend` scene file.
@@ -80,6 +80,12 @@ conda activate blendmimic3d-controller
 python generate_dataset.py --config configs/examples/generation_example.yaml --dry-run
 python generate_dataset.py --config configs/examples/generation_example.yaml
 ```
+
+Use `--camera-workers 2` or `--camera-workers 4` with either the single-sample
+controller or `run.sh`. The default is one worker. Video encoding, validation,
+and publication finish before the next sample starts. Camera logs and RGB
+stage wall time are recorded under the configured run log directory.
+When `--camera-workers` is specified for a batch, a failed sample stops the batch.
 
 For a sequential batch, select one or more Scene and Action configs. Use
 `--dry-run` first, then remove it to generate. Each valid `PxxxAxxxRxxx.fbx`

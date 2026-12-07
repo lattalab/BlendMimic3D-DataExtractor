@@ -10,7 +10,7 @@ Usage: run_annotations.sh --blend-file WORKING.blend --blender BLENDER.exe [opti
 Options:
   -a, --action NAME       Legacy action output name; omit to detect scene targets.
   -s, --subject NAME      Legacy subject output folder (default: S1).
-  -j, --joint-id ID       Mixamo joint prefix (default: empty).
+  -j, --joint-id ID       Legacy option; bone prefixes are resolved automatically.
   -r, --armature NAME     Armature object name (default: Armature).
   -b, --blend-file FILE   Working .blend; its directory is the process cwd.
       --blender FILE      Windows Blender executable; BLENDER_PATH also works.
@@ -50,6 +50,9 @@ while (($#)); do
 done
 
 # Keep the working blend and process cwd together for both legacy path styles.
+if [[ -n "$JOINT_ID" ]]; then
+    printf '[WARN] --joint-id is ignored; joint names are resolved from the armature.\n' >&2
+fi
 [[ "$SUBJECT" =~ ^[A-Za-z0-9_-]+$ ]] || fail "subject must be a path-safe identifier"
 [[ -n "$ARMATURE_NAME" ]] || fail "armature name must not be empty"
 [[ -n "$BLENDER_EXECUTABLE" ]] || fail "set --blender or BLENDER_PATH"

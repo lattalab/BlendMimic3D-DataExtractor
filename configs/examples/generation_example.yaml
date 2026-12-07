@@ -33,6 +33,6 @@ output:
   # dataset root folder
   root: "/mnt/c/Users/vlva8/Desktop/DataGeneration/BlendMimic3D"
   # temporary runs folder for data generation
-  runs_root: runs
+  runs_root: logs
   overwrite: false
   save_working_blend: false
